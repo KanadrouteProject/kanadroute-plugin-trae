@@ -1,4 +1,4 @@
-"""TRAE CN plugin configuration."""
+"""TRAECN plugin configuration."""
 
 from __future__ import annotations
 

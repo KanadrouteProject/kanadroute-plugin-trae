@@ -1,4 +1,4 @@
-"""TRAE CN desktop `tc` AES-128-CBC decryptor, PKCE, and ECDSA P-256 DeviceProof helpers."""
+"""TRAECN desktop `tc` AES-128-CBC decryptor, PKCE, and ECDSA P-256 DeviceProof helpers."""
 
 from __future__ import annotations
 

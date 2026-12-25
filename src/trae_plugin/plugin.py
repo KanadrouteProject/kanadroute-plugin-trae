@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import secrets
+import socket
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -68,6 +69,38 @@ except Exception:
 
 _AUTH_CODES = {1001, 1002, 4014, 20324, 20101, 20315, 20125, 20126, 20401, 20403, 20405, 10101}
 _TERMINAL_CHECKIN_STATES = {"disabled", "already_checked", "confirmed", "failed", "ambiguous"}
+_CALLBACK_HOSTS = {"127.0.0.1", "localhost"}
+_CALLBACK_PORT = 18924
+_CALLBACK_PATH = "/authorize"
+
+
+def _probe_loopback(port: int = _CALLBACK_PORT) -> str:
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", port))
+        return f"本机回调端口 {port} 可用"
+    except OSError as exc:
+        return f"本机回调端口 {port} 无法绑定：{exc}。请关闭占用该端口的程序后重试，或确认粘贴的是完整回调 URL。"
+    finally:
+        sock.close()
+
+
+def diagnose_callback_url(callback_url: str, *, expected_port: int = _CALLBACK_PORT) -> str | None:
+    raw = (callback_url or "").strip()
+    if not raw:
+        return "回调 URL 为空"
+    parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
+    if parsed.scheme != "http":
+        return f"回调必须是 http 本机地址，当前协议为 {parsed.scheme or '空'}"
+    host = (parsed.hostname or "").lower()
+    if host not in _CALLBACK_HOSTS:
+        return f"回调主机必须是 127.0.0.1 或 localhost，当前为 {parsed.hostname or '空'}"
+    path = parsed.path.rstrip("/") or "/"
+    if path != _CALLBACK_PATH:
+        return f"回调路径必须是 {_CALLBACK_PATH}，当前为 {parsed.path or '/'}"
+    if parsed.port != expected_port:
+        return f"回调端口应为 {expected_port}，当前为 {parsed.port or '默认 80'}"
+    return None
 
 
 def _extract_trae_auth_code(callback_url: str) -> str:
@@ -172,7 +205,7 @@ def _convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     else:
                         raise UpstreamError(
                             UpstreamErrorKind.CLIENT,
-                            f"TRAE CN only supports text content parts (got {p.get('type')!r})",
+                            f"TRAECN only supports text content parts (got {p.get('type')!r})",
                             http_status=400,
                         )
         entry: dict[str, Any] = {"role": role, "content": parts}
@@ -201,7 +234,7 @@ def _convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 class TraePlugin(ProviderPlugin):
-    """Personal TRAE CN provider plugin fixing all 6 standalone edge-case bugs."""
+    """Personal TRAECN provider plugin fixing all 6 standalone edge-case bugs."""
 
     def __init__(self, manifest: PluginManifest) -> None:
         super().__init__(manifest)
@@ -246,11 +279,11 @@ class TraePlugin(ProviderPlugin):
                 AuthFlowSpec(
                     id="snapshot",
                     label="桌面端 storage.json 导入",
-                    description="读取本机 Trae CN 桌面客户端 storage.json 并解密 tc 密文",
+                    description="读取本机 TRAECN 桌面客户端 storage.json 并解密 tc 密文",
                     kind="form",
                     regions=["cn"],
                     fields=[
-                        FieldHint(name="alias", label="备注名称", placeholder="本机 TRAE"),
+                        FieldHint(name="alias", label="备注名称", placeholder="本机 TRAECN"),
                         FieldHint(name="storage_path", label="storage.json 路径（留空自动探测）", input_type="text"),
                     ],
                 ),
@@ -319,7 +352,7 @@ class TraePlugin(ProviderPlugin):
                     ],
                     inline_actions=["checkin_status", "checkin", "refresh"],
                     toolbar_actions=["checkin"],
-                    banner="风控保护：TRAE 默认启用单账号亲和且禁止跨账号故障转移；每日签到由 WAL 写前日志保护，网络异常进入 ambiguous 后不会重复发送。",
+                    banner="风控保护：TRAECN 默认启用单账号亲和且禁止跨账号故障转移；每日签到由 WAL 写前日志保护，网络异常进入 ambiguous 后不会重复发送。",
                 )
             ],
         )
@@ -539,7 +572,7 @@ class TraePlugin(ProviderPlugin):
         if code == 4011 or http_status == 429:
             return UpstreamError(UpstreamErrorKind.SOFT_RATE, text[:300], http_status=429, upstream_code=str(code or 429), model_id=model_id)
         if code in (4015, 4019):
-            return UpstreamError(UpstreamErrorKind.CLIENT, f"TRAE risk control ({code}): {text[:200]}", http_status=403, upstream_code=str(code), model_id=model_id)
+            return UpstreamError(UpstreamErrorKind.CLIENT, f"TRAECN risk control ({code}): {text[:200]}", http_status=403, upstream_code=str(code), model_id=model_id)
         if code in (4023, 3004):
             return UpstreamError(UpstreamErrorKind.BAD_PARAMS, text[:300], http_status=400, upstream_code=str(code), model_id=model_id)
         if http_status >= 500:
@@ -636,7 +669,7 @@ class TraePlugin(ProviderPlugin):
                 parsed = parse_desktop_storage(Path(sp))
                 if parsed["access_token"] != account.secrets.get("access_token"):
                     return RefreshOutcome(updated=True, secrets={**account.secrets, **parsed})
-            return RefreshOutcome(updated=False, mark_reauth=True, error="Desktop storage token expired; relogin in Trae CN IDE")
+            return RefreshOutcome(updated=False, mark_reauth=True, error="Desktop storage token expired; relogin in TRAECN IDE")
         if account.kind != "oauth":
             return RefreshOutcome(updated=False, mark_reauth=True, error="Manual token expired")
 
@@ -688,12 +721,12 @@ class TraePlugin(ProviderPlugin):
             sp_raw = str(params.get("storage_path") or "").strip()
             target_path = Path(sp_raw) if sp_raw else next((p for p in default_storage_paths() if p.is_file()), None)
             if not target_path or not target_path.is_file():
-                raise ValueError("未找到本机 Trae CN storage.json，请手动指定路径")
+                raise ValueError("未找到本机 TRAECN storage.json，请手动指定路径")
             parsed = parse_desktop_storage(target_path)
             bundle = ImportedAccountBundle(
                 external_uid=parsed["uid"] or None,
                 region="cn",
-                alias=str(params.get("alias") or "TRAE Desktop"),
+                alias=str(params.get("alias") or "TRAECN Desktop"),
                 kind="snapshot",
                 device_id=parsed["device_id"],
                 secrets={**parsed, "storage_path": str(target_path)},
@@ -716,7 +749,7 @@ class TraePlugin(ProviderPlugin):
             bundle = ImportedAccountBundle(
                 external_uid=uid or None,
                 region="cn",
-                alias=str(params.get("alias") or uid[:8] or "TRAE Manual"),
+                alias=str(params.get("alias") or uid[:8] or "TRAECN Manual"),
                 kind="manual",
                 device_id=did,
                 secrets={
@@ -739,6 +772,7 @@ class TraePlugin(ProviderPlugin):
         device_id = str(secrets.randbelow(9 * 10**14) + 10**14)
         machine_id = secrets.token_hex(32)
         cb_url = "http://127.0.0.1:18924/authorize"
+        loopback_note = _probe_loopback()
         auth_url = "https://www.trae.cn/authorization?" + urlencode(
             {
                 "login_version": "1",
@@ -774,7 +808,7 @@ class TraePlugin(ProviderPlugin):
             session_id=sid, plugin_id=self.manifest.id, flow_id=flow_id, region=region,
             target_account_id=target_account.id if target_account else None,
             status="pending", auth_url=auth_url, callback_url=cb_url,
-            message="在浏览器登录个人版 TRAECN 后，将跳转的回调 URL 粘贴至此提交",
+            message=f"在浏览器登录个人版 TRAECN 后，将跳转的回调 URL 粘贴至此提交。{loopback_note}",
             created_at=now, expires_at=now + 600,
         )
 
@@ -791,6 +825,9 @@ class TraePlugin(ProviderPlugin):
         if not st:
             return AuthFlowPollResult(status="expired", message="OAuth session expired")
         cfg = self.ctx.get_config()
+        diagnosis = diagnose_callback_url(callback_url)
+        if diagnosis:
+            raise ValueError(f"回调 URL 自检失败：{diagnosis}")
         parsed = urlsplit(callback_url.strip())
         qs = parse_qs(parsed.query)
         if parsed.fragment:
@@ -852,19 +889,19 @@ class TraePlugin(ProviderPlugin):
         )
         info = info_r.json() if info_r.status_code == 200 else {}
         if isinstance(info, dict) and not is_personal_cn_identity(info.get("Result") or info):
-            raise ValueError("Only personal TRAE CN (toC) accounts are supported")
+            raise ValueError("Only personal TRAECN (toC) accounts are supported")
         claims = jwt_claims(at)
         d = claims.get("data") if isinstance(claims.get("data"), dict) else {}
         uid = str(claims.get("user_id") or claims.get("uid") or d.get("user_id") or d.get("id") or "")
         self._oauth_sessions.pop(session.session_id, None)
         return AuthFlowPollResult(
             status="completed",
-            message="TRAE CN 授权成功",
+            message="TRAECN 授权成功",
             reauth_account_id=st["target_id"],
             account_bundle=ImportedAccountBundle(
                 external_uid=uid or None,
                 region="cn",
-                alias=st["alias"] or uid[:8] or "TRAE OAuth",
+                alias=st["alias"] or uid[:8] or "TRAECN OAuth",
                 kind="oauth" if rt else "manual",
                 device_id=st["device_id"],
                 secrets={
@@ -891,7 +928,7 @@ class TraePlugin(ProviderPlugin):
             ImportedAccountBundle(
                 external_uid=str(acc.get("uid") or "") or None,
                 region="cn",
-                alias=str(acc.get("alias") or "TRAE"),
+                alias=str(acc.get("alias") or "TRAECN"),
                 kind=mode,
                 device_id=str(acc.get("device_id") or "") or None,
                 checkin_enabled=False,
@@ -1021,7 +1058,7 @@ class TraePlugin(ProviderPlugin):
         return [
             DetailSection(
                 id="meta",
-                title="TRAE CN 账号与风控信息",
+                title="TRAECN 账号与风控信息",
                 kind="kv_grid",
                 data={
                     "认证模式": account.kind,
@@ -1042,7 +1079,7 @@ class TraePlugin(ProviderPlugin):
         return [
             ScheduledJobSpec(
                 id="daily_checkin",
-                label="TRAE CN WAL 幂等每日签到",
+                label="TRAECN WAL 幂等每日签到",
                 trigger="cron",
                 cron=f"{mm} {hh} * * *",
                 timezone=str(getattr(cfg, "timezone", "Asia/Shanghai")),

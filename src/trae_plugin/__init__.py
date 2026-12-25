@@ -1,4 +1,4 @@
-"""TRAE CN plugin package."""
+"""TRAECN plugin package."""
 
 from .plugin import TraePlugin
 
