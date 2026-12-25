@@ -1,0 +1,947 @@
+"""TRAE CN ProviderPlugin with v3_utils protocol, anti-WAF headers, and Fail-Closed WAL check-in."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+import time
+import uuid
+from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlsplit
+from zoneinfo import ZoneInfo
+
+from kanadroute_sdk import (
+    AccountActionSpec,
+    AccountContext,
+    ActionResult,
+    AuthFlowPollResult,
+    AuthFlowSession,
+    AuthFlowSpec,
+    BuiltinColumnSpec,
+    BuiltinPagePayload,
+    BuiltinPageSpec,
+    BuiltinStatSpec,
+    CanonicalChatRequest,
+    DetailSection,
+    ExportedCredentialFile,
+    FieldHint,
+    HttpClientProfile,
+    ImportedAccountBundle,
+    JournalCorruptError,
+    ModelDescriptor,
+    PluginManifest,
+    PluginUISchema,
+    PreparedRequest,
+    ProviderPlugin,
+    RefreshOutcome,
+    RefreshPolicy,
+    ScheduledJobSpec,
+    SettingsSectionSpec,
+    StreamEvent,
+    StreamEventKind,
+    UpstreamError,
+    UpstreamErrorKind,
+    UsageData,
+)
+from pydantic import BaseModel
+
+from .config import TraeConfig
+from .crypto_storage import (
+    default_storage_paths,
+    generate_ec_keypair,
+    is_personal_cn_identity,
+    jwt_claims,
+    make_device_proof,
+    parse_desktop_storage,
+    pkce_pair,
+)
+
+try:
+    _BJ_TZ: Any = ZoneInfo("Asia/Shanghai")
+except Exception:
+    _BJ_TZ = timezone(timedelta(hours=8))
+
+_AUTH_CODES = {1001, 1002, 4014, 20324, 20101, 20315, 20125, 20126, 20401, 20403, 20405, 10101}
+_TERMINAL_CHECKIN_STATES = {"disabled", "already_checked", "confirmed", "failed", "ambiguous"}
+
+
+def _beijing_today() -> str:
+    return datetime.now(_BJ_TZ).strftime("%Y-%m-%d")
+
+
+def _chat_headers(cfg: TraeConfig, account: AccountContext, token: str, *, accept: str = "text/event-stream") -> dict[str, str]:
+    vc = str(cfg.ide_version_code)
+    return {
+        "Content-Type": "application/json",
+        "User-Agent": "node",  # CRITICAL anti-WAF header (httpx UA triggers 429/4011!)
+        "Authorization": f"Cloud-IDE-JWT {token}",
+        "X-Cloudide-Token": token,
+        "X-Ide-Token": token,
+        "X-Uid": account.external_uid or str(account.secrets.get("uid") or ""),
+        "x-app-id": cfg.app_id,
+        "x-app-version": "default",
+        "x-app-version-code": vc,
+        "x-device-id": account.device_id or str(account.secrets.get("device_id") or ""),
+        "x-machine-id": str(account.secrets.get("machine_id") or ""),
+        "x-request-id": str(uuid.uuid4()),
+        "x-ide-version": cfg.ide_version,
+        "x-ide-version-code": vc,
+        "x-ide-version-type": "stable",
+        "x-device-cpu": "x64",
+        "x-device-brand": "PC",
+        "x-device-type": "windows",
+        "x-os-version": "Windows 10",
+        "x-system-type": "Windows_NT",
+        "Accept": accept,
+    }
+
+
+def _checkin_headers(cfg: TraeConfig, account: AccountContext, token: str) -> dict[str, str]:
+    return {
+        "Content-Type": "application/json",
+        "Authorization": f"Cloud-IDE-JWT {token}",
+        "x-device-id": account.device_id or str(account.secrets.get("device_id") or ""),
+        "x-device-brand": "Windows",
+        "x-device-type": "windows",
+        "x-os-version": "10.0.26100",
+        "x-app-version": cfg.ide_version,
+        "x-user-region": "CN",
+        "User-Agent": f"Trae CN/{cfg.ide_version}",
+    }
+
+
+def _convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        role = str(msg.get("role", "user"))
+        if role == "developer":
+            role = "system"
+        raw_content = msg.get("content")
+        parts: list[dict[str, Any]] = []
+        if isinstance(raw_content, str) and raw_content:
+            parts.append({"type": "text", "text": raw_content})
+        elif isinstance(raw_content, list):
+            for p in raw_content:
+                if isinstance(p, str) and p:
+                    parts.append({"type": "text", "text": p})
+                elif isinstance(p, dict):
+                    if p.get("type") in ("text", "input_text", "output_text"):
+                        parts.append({"type": "text", "text": str(p.get("text", ""))})
+                    else:
+                        raise UpstreamError(
+                            UpstreamErrorKind.CLIENT,
+                            f"TRAE CN only supports text content parts (got {p.get('type')!r})",
+                            http_status=400,
+                        )
+        entry: dict[str, Any] = {"role": role, "content": parts}
+        if role == "assistant" and isinstance(msg.get("tool_calls"), list):
+            calls = []
+            for tc in msg["tool_calls"]:
+                fn = tc.get("function") or {}
+                args = fn.get("arguments", "")
+                if not isinstance(args, str):
+                    args = json.dumps(args, ensure_ascii=False)
+                # Upstream protobuf requires `function_call`, NOT `function`!
+                calls.append(
+                    {
+                        "id": str(tc.get("id") or f"call_{uuid.uuid4().hex[:16]}"),
+                        "type": "function",
+                        "function_call": {"name": str(fn.get("name") or ""), "arguments": args},
+                    }
+                )
+            entry["tool_calls"] = calls
+        elif role == "tool":
+            entry["tool_call_id"] = str(msg.get("tool_call_id") or "")
+            if msg.get("name"):
+                entry["name"] = str(msg["name"])
+        out.append(entry)
+    return out
+
+
+class TraePlugin(ProviderPlugin):
+    """Personal TRAE CN provider plugin fixing all 6 standalone edge-case bugs."""
+
+    def __init__(self, manifest: PluginManifest) -> None:
+        super().__init__(manifest)
+        self._oauth_sessions: dict[str, dict[str, Any]] = {}
+
+    def get_config_model(self) -> type[BaseModel]:
+        return TraeConfig
+
+    def get_http_profile(self) -> HttpClientProfile:
+        return HttpClientProfile(http2=True, connect_timeout=10.0, read_timeout=180.0, write_timeout=30.0)
+
+    def get_refresh_policy(self) -> RefreshPolicy:
+        return RefreshPolicy(single_attempt=False, skew_seconds=300)
+
+    def allow_cross_account_failover(self) -> bool:
+        cfg = self.ctx.get_config() if self.ctx else TraeConfig()
+        return bool(getattr(cfg, "allow_cross_account_failover", False))
+
+    def get_pool_strategy(self) -> str:
+        return "weighted" if self.allow_cross_account_failover() else "single_affinity"
+
+    def requires_unique_device_id(self) -> bool:
+        return True
+
+    def get_account_concurrency_default(self) -> int:
+        # Dynamic read (fixes standalone static asyncio.Semaphore bug!)
+        cfg = self.ctx.get_config() if self.ctx else TraeConfig()
+        return int(getattr(cfg, "max_concurrency", 2))
+
+    def get_ui_schema(self) -> PluginUISchema:
+        return PluginUISchema(
+            auth_flows=[
+                AuthFlowSpec(
+                    id="oauth",
+                    label="个人版 CN OAuth (ECDSA 设备证明)",
+                    description="生成 TRAE CN 授权链接，完成后粘贴回调 URL 完成绑定",
+                    kind="loopback_callback",
+                    supports_manual_callback=True,
+                    supports_reauth=True,
+                    regions=["cn"],
+                ),
+                AuthFlowSpec(
+                    id="snapshot",
+                    label="桌面端 storage.json 导入",
+                    description="读取本机 Trae CN 桌面客户端 storage.json 并解密 tc 密文",
+                    kind="form",
+                    regions=["cn"],
+                    fields=[
+                        FieldHint(name="alias", label="备注名称", placeholder="本机 TRAE"),
+                        FieldHint(name="storage_path", label="storage.json 路径（留空自动探测）", input_type="text"),
+                    ],
+                ),
+                AuthFlowSpec(
+                    id="manual",
+                    label="手动 JWT 导入",
+                    kind="form",
+                    regions=["cn"],
+                    fields=[
+                        FieldHint(name="alias", label="备注名称"),
+                        FieldHint(name="access_token", label="Cloud-IDE JWT", input_type="password", required=True),
+                        FieldHint(name="device_id", label="Device ID (12-20位数字)", required=True),
+                        FieldHint(name="machine_id", label="Machine ID", required=True),
+                        FieldHint(name="refresh_token", label="Refresh Token (可选)", input_type="password"),
+                    ],
+                ),
+            ],
+            import_formats=[
+                AuthFlowSpec(id="trae_credential", label="导入 trae-auth v1 JSON", kind="file_upload", accept=".json")
+            ],
+            supports_export=True,
+            account_actions=[
+                AccountActionSpec(id="checkin_status", label="查询签到状态", supports_single=True, supports_batch=False, icon="info"),
+                AccountActionSpec(
+                    id="checkin",
+                    label="WAL 幂等签到",
+                    confirm_message="每日签到为严格一次 (At-Most-Once) 写前日志保护操作，确定立即执行吗？",
+                    supports_single=True,
+                    supports_batch=True,
+                    icon="calendar-check",
+                ),
+                AccountActionSpec(id="checkin_history", label="60天签到记录", supports_single=True, supports_batch=False, icon="history"),
+                AccountActionSpec(id="refresh", label="刷新令牌", supports_single=True, supports_batch=False, icon="refresh-cw"),
+            ],
+            settings_sections=[
+                SettingsSectionSpec(
+                    id="general",
+                    title="连接与风控",
+                    fields=[
+                        FieldHint(name="allow_cross_account_failover", label="允许跨账号自动故障转移", input_type="boolean", description="默认关闭以严格避免风控扩散"),
+                        FieldHint(name="max_concurrency", label="单账号并发上限 (1-8)", input_type="number", min_value=1, max_value=8),
+                        FieldHint(name="checkin_enabled", label="启用自动签到调度", input_type="boolean"),
+                        FieldHint(name="checkin_time", label="每日签到基准时间 (UTC+8)", input_type="time"),
+                        FieldHint(name="checkin_jitter_seconds", label="确定性抖动秒数", input_type="number", min_value=0, max_value=7200),
+                    ],
+                )
+            ],
+            builtin_pages=[
+                BuiltinPageSpec(
+                    id="accounts",
+                    label="TRAE 账号",
+                    title="TRAE CN 账号与风控工作台",
+                    description="管理唯一 Device ID 绑定、单号亲和防风控策略与 WAL Fail-Closed 幂等每日签到",
+                    icon="shield",
+                    kind="accounts",
+                    show_in_sidebar=True,
+                    sidebar_order=40,
+                    show_health_card=True,
+                    show_region_filter=False,
+                    show_jobs_card=True,
+                    columns=[
+                        BuiltinColumnSpec(key="kind", label="导入方式", format="badge"),
+                        BuiltinColumnSpec(key="device_id", label="唯一 Device ID", format="mono"),
+                        BuiltinColumnSpec(key="last_checkin", label="WAL 签到状态", format="badge"),
+                        BuiltinColumnSpec(key="extras.failover_policy", label="风控策略", format="badge"),
+                    ],
+                    inline_actions=["checkin_status", "checkin", "refresh"],
+                    toolbar_actions=["checkin"],
+                    banner="风控保护：TRAE 默认启用单账号亲和且禁止跨账号故障转移；每日签到由 WAL 写前日志保护，网络异常进入 ambiguous 后不会重复发送。",
+                )
+            ],
+        )
+
+    async def get_builtin_page_data(
+        self,
+        page_id: str,  # noqa: ARG002
+        accounts: list[AccountContext],
+    ) -> BuiltinPagePayload:
+        cfg = self.ctx.get_config() if self.ctx else TraeConfig()
+        dev_cnt = sum(1 for a in accounts if a.device_id)
+        ambiguous_cnt = sum(1 for a in accounts if str(a.state.get("last_checkin") or "") == "ambiguous")
+        allow_fo = bool(getattr(cfg, "allow_cross_account_failover", False))
+        policy_label = "允许故障转移" if allow_fo else "单号亲和"
+        alerts: list[dict[str, str]] = []
+        if ambiguous_cnt > 0:
+            alerts.append(
+                {
+                    "title": f"发现 {ambiguous_cnt} 个待人工核查的签到账号",
+                    "message": "这些账号在每日签到期间发生网络中断并已进入 ambiguous 状态，WAL 已阻止自动重发，请点击「查询签到状态」确认结果。",
+                    "variant": "destructive",
+                }
+            )
+        return BuiltinPagePayload(
+            stats=[
+                BuiltinStatSpec(id="devices", label="已绑定唯一设备", value=str(dev_cnt), description="严格限制 Device ID 唯一"),
+                BuiltinStatSpec(id="failover", label="跨号故障转移", value="开启" if allow_fo else "关闭", description="默认关闭以防风控扩散"),
+                BuiltinStatSpec(id="concurrency", label="单账号并发上限", value=str(getattr(cfg, "max_concurrency", 2)), description="保护上游风控配额"),
+                BuiltinStatSpec(id="ambiguous", label="待核查 (ambiguous)", value=str(ambiguous_cnt), description="WAL Fail-Closed 保护"),
+            ],
+            alerts=alerts,
+            row_extras={a.id: {"failover_policy": policy_label} for a in accounts},
+        )
+
+    def resolve_model_alias(self, requested_id: str) -> tuple[str, str | None] | None:
+        if requested_id.lower().startswith("trae/"):
+            return requested_id[5:], "cn"
+        return None
+
+    async def fetch_models(
+        self,
+        account: AccountContext | None,
+        *,
+        region: str = "cn",
+        force: bool = False,  # noqa: ARG002
+    ) -> list[ModelDescriptor]:
+        if account is None or self.ctx is None:
+            return []
+        cfg = self.ctx.get_config()
+        url = f"{cfg.agent_base.rstrip('/')}/api/ide/v1/get_detail_param"
+        token = str(account.secrets.get("access_token") or "")
+        body = {
+            "function": "chat_v3",
+            "config_names": None,
+            "need_prompt": False,
+            "current_config_info": None,
+            "poly_prompt": True,
+            "mode_type": None,
+            "agent_type": None,
+        }
+        resp = await self.ctx.http_client.post(
+            url,
+            json=body,
+            headers=_chat_headers(cfg, account, token, accept="application/json, text/plain, */*"),
+        )
+        if resp.status_code != 200:
+            return []
+        raw = resp.json()
+        items = raw.get("config_info_list") if isinstance(raw, dict) else []
+        out: list[ModelDescriptor] = []
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("usage") != "chat_completion" or item.get("is_invisible_to_user") or item.get("config_switch") is False:
+                continue
+            cname = str(item.get("config_name") or "")
+            if not cname:
+                continue
+            dcfg = item.get("display_config") or {}
+            rcfg = item.get("reasoning_effort_config") or {}
+            ctx_map = item.get("context_window_tokens") or {}
+            details = item.get("model_detail_list") or []
+            max_out = int(details[0].get("max_tokens") or 0) if details and isinstance(details[0], dict) else None
+            out.append(
+                ModelDescriptor(
+                    id=cname,
+                    display_name=str(dcfg.get("display_name") or cname),
+                    region=region,
+                    context_window=int(ctx_map.get("max") or ctx_map.get("default") or 0) or None,
+                    max_output_tokens=max_out or None,
+                    supports_tools=bool((item.get("extra_config") or {}).get("native_function_call", True)),
+                    supports_reasoning=bool(rcfg.get("support_thinking")),
+                    reasoning_efforts=list(rcfg.get("options") or []),
+                    default_reasoning_effort=rcfg.get("default_level"),
+                    supports_vision=bool(dcfg.get("multimodal")),
+                    is_default=bool(item.get("is_default")),
+                    aliases=[f"{cname}__dev"],
+                )
+            )
+        return out
+
+    async def prepare_request(self, account: AccountContext, req: CanonicalChatRequest) -> PreparedRequest:
+        cfg = self.ctx.get_config() if self.ctx else TraeConfig()
+        bare = req.model[5:] if req.model.lower().startswith("trae/") else req.model
+        messages = _convert_messages(req.messages)
+        body: dict[str, Any] = {
+            "model_name": bare,
+            "config_name": bare,
+            "messages": messages,
+            "stream": True,
+        }
+        if req.tools:
+            converted_tools = []
+            for t in req.tools:
+                if t.get("type") == "function" and isinstance(t.get("function"), dict):
+                    fn = dict(t["function"])
+                    params = fn.get("parameters")
+                    # Upstream rejects dict parameters with HTTP 400 — MUST serialize to JSON string!
+                    if not isinstance(params, str):
+                        fn["parameters"] = json.dumps(params or {"type": "object", "properties": {}}, ensure_ascii=False)
+                    converted_tools.append({"type": "function", "function": fn})
+            if converted_tools:
+                body["tools"] = converted_tools
+                if req.tool_choice is not None:
+                    body["tool_choice"] = req.tool_choice
+        if req.temperature is not None:
+            body["temperature"] = req.temperature
+        if req.top_p is not None:
+            body["top_p"] = req.top_p
+        if req.max_tokens or req.max_completion_tokens:
+            body["max_tokens"] = int(req.max_tokens or req.max_completion_tokens)
+        if req.reasoning_effort:
+            body["reasoning_effort"] = req.reasoning_effort
+
+        token = str(account.secrets.get("access_token") or "")
+        url = f"{cfg.agent_base.rstrip('/')}/api/agent/v3/llm_utils_chat"
+        headers = _chat_headers(cfg, account, token)
+        return PreparedRequest(
+            url=url,
+            method="POST",
+            headers=headers,
+            body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            model_id=bare,
+        )
+
+    def classify_error(
+        self,
+        *,
+        http_status: int,
+        body: bytes | str | dict[str, Any],
+        headers: dict[str, str] | None = None,  # noqa: ARG002
+        model_id: str | None = None,
+    ) -> UpstreamError:
+        text = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else (
+            json.dumps(body, ensure_ascii=False) if isinstance(body, dict) else str(body)
+        )
+        code: int | None = None
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict) and obj.get("code") is not None:
+                code = int(obj["code"])
+        except Exception:
+            pass
+        if http_status in (401, 403) or (code is not None and code in _AUTH_CODES):
+            return UpstreamError(UpstreamErrorKind.AUTH, text[:300], http_status=401, upstream_code=str(code or http_status), model_id=model_id)
+        if code == 4008:
+            return UpstreamError(UpstreamErrorKind.HARD_CREDIT, text[:300], http_status=429, upstream_code="4008", model_id=model_id)
+        if code == 4011 or http_status == 429:
+            return UpstreamError(UpstreamErrorKind.SOFT_RATE, text[:300], http_status=429, upstream_code=str(code or 429), model_id=model_id)
+        if code in (4015, 4019):
+            return UpstreamError(UpstreamErrorKind.CLIENT, f"TRAE risk control ({code}): {text[:200]}", http_status=403, upstream_code=str(code), model_id=model_id)
+        if code in (4023, 3004):
+            return UpstreamError(UpstreamErrorKind.BAD_PARAMS, text[:300], http_status=400, upstream_code=str(code), model_id=model_id)
+        if http_status >= 500:
+            return UpstreamError(UpstreamErrorKind.SERVER, text[:300], http_status=http_status, upstream_code=str(code or http_status), model_id=model_id)
+        return UpstreamError(UpstreamErrorKind.CLIENT, text[:300], http_status=http_status or 400, upstream_code=str(code or ""), model_id=model_id)
+
+    async def stream_chat(self, account: AccountContext, prepared: PreparedRequest) -> AsyncIterator[StreamEvent]:  # noqa: ARG002
+        assert self.ctx is not None
+        last_usage: UsageData | None = None
+        seen_tool = False
+        async with self.ctx.http_client.stream(
+            prepared.method, prepared.url, headers=prepared.headers, content=prepared.body
+        ) as resp:
+            if resp.status_code != 200:
+                raw = await resp.aread()
+                raise self.classify_error(http_status=resp.status_code, body=raw, model_id=prepared.model_id)
+
+            event_name = ""
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line:
+                    event_name = ""
+                    continue
+                if line.startswith("event:"):
+                    event_name = line[6:].strip()
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if event_name in ("metadata", "timing_cost", "extra_info"):
+                    continue
+                try:
+                    data = json.loads(data_str)
+                except ValueError:
+                    continue
+                if event_name == "error":
+                    raise self.classify_error(http_status=200, body=data, model_id=prepared.model_id)
+                if event_name in ("token_usage", "usage", "notify_usage"):
+                    last_usage = UsageData(
+                        prompt_tokens=int(data.get("prompt_tokens", 0) or 0),
+                        completion_tokens=int(data.get("completion_tokens", 0) or 0),
+                        total_tokens=int(data.get("total_tokens", 0) or 0),
+                        cached_tokens=int(data.get("cache_read_input_tokens", 0) or 0),
+                        cache_creation_tokens=int(data.get("cache_creation_input_tokens", 0) or 0),
+                        reasoning_tokens=int(data.get("reasoning_tokens", 0) or 0),
+                    )
+                    continue
+                if event_name == "done":
+                    fr = str(data.get("finish_reason") or "stop")
+                    if seen_tool and fr != "length":
+                        fr = "tool_calls"
+                    yield StreamEvent(kind=StreamEventKind.FINISH, finish_reason=fr, usage=last_usage)
+                    yield StreamEvent(kind=StreamEventKind.DONE)
+                    return
+
+                tcs = None
+                if isinstance(data.get("tool_calls"), list) and data["tool_calls"]:
+                    seen_tool = True
+                    tcs = []
+                    for tc in data["tool_calls"]:
+                        fn_obj = tc.get("function_call") or tc.get("function") or {}
+                        tcs.append(
+                            {
+                                "index": int(tc.get("index", 0)),
+                                "id": tc.get("id", ""),
+                                "type": "function",
+                                "function": {
+                                    "name": fn_obj.get("name", ""),
+                                    "arguments": fn_obj.get("arguments") or tc.get("partial_arguments") or "",
+                                },
+                            }
+                        )
+                yield StreamEvent(
+                    kind=StreamEventKind.DELTA,
+                    content=data.get("response") or data.get("content"),
+                    reasoning_content=data.get("reasoning_content"),
+                    tool_calls=tcs,
+                )
+
+            yield StreamEvent(kind=StreamEventKind.FINISH, finish_reason="tool_calls" if seen_tool else "stop", usage=last_usage)
+            yield StreamEvent(kind=StreamEventKind.DONE)
+
+    def account_needs_refresh(self, account: AccountContext, skew_seconds: int) -> bool:
+        if account.kind != "oauth":
+            return False
+        exp = int(account.secrets.get("expires_at") or 0)
+        return exp > 0 and (exp - int(time.time() * 1000) <= skew_seconds * 1000)
+
+    async def refresh_account(self, account: AccountContext, *, force: bool = False) -> RefreshOutcome:  # noqa: ARG002
+        assert self.ctx is not None
+        if account.kind == "snapshot":
+            sp = str(account.secrets.get("storage_path") or "")
+            if sp and Path(sp).is_file():
+                parsed = parse_desktop_storage(Path(sp))
+                if parsed["access_token"] != account.secrets.get("access_token"):
+                    return RefreshOutcome(updated=True, secrets={**account.secrets, **parsed})
+            return RefreshOutcome(updated=False, mark_reauth=True, error="Desktop storage token expired; relogin in Trae CN IDE")
+        if account.kind != "oauth":
+            return RefreshOutcome(updated=False, mark_reauth=True, error="Manual token expired")
+
+        cfg = self.ctx.get_config()
+        sec = dict(account.secrets)
+        rt = str(sec.get("refresh_token") or "")
+        priv_pem = str(sec.get("private_key_pem") or "")
+        if not rt or not priv_pem:
+            return RefreshOutcome(updated=False, mark_reauth=True, error="Missing refresh_token or EC private key")
+        proof = make_device_proof(cfg.client_id, rt, priv_pem)
+        url = f"{cfg.api_base.rstrip('/')}/trae/api/v3/oauth/ExchangeToken"
+        body = {
+            "ClientID": cfg.client_id,
+            "ClientSecret": "",
+            "RefreshToken": rt,
+            "DeviceInfo": sec.get("device_info") or {},
+            "DeviceProof": proof,
+        }
+        resp = await self.ctx.http_client.post(url, json=body)
+        if resp.status_code != 200:
+            return RefreshOutcome(updated=False, mark_reauth=True, error=f"ExchangeToken HTTP {resp.status_code}")
+        data = resp.json()
+        res = data.get("Result") or data.get("Data") or data
+        new_at = str(res.get("Token") or res.get("token") or res.get("access_token") or "")
+        if not new_at:
+            return RefreshOutcome(updated=False, mark_reauth=True, error="No token in ExchangeToken response")
+        sec["access_token"] = new_at
+        if res.get("RefreshToken") or res.get("refresh_token"):
+            sec["refresh_token"] = str(res.get("RefreshToken") or res.get("refresh_token"))
+        claims = jwt_claims(new_at)
+        if isinstance(claims.get("exp"), (int, float)):
+            sec["expires_at"] = int(claims["exp"] * 1000)
+        return RefreshOutcome(updated=True, secrets=sec)
+
+    async def start_auth_flow(
+        self,
+        flow_id: str,
+        params: dict[str, Any],
+        *,
+        region: str = "cn",
+        target_account: AccountContext | None = None,
+    ) -> AuthFlowSession:
+        assert self.ctx is not None
+        cfg = self.ctx.get_config()
+        sid = str(uuid.uuid4())
+        now = time.time()
+
+        if flow_id == "snapshot":
+            sp_raw = str(params.get("storage_path") or "").strip()
+            target_path = Path(sp_raw) if sp_raw else next((p for p in default_storage_paths() if p.is_file()), None)
+            if not target_path or not target_path.is_file():
+                raise ValueError("未找到本机 Trae CN storage.json，请手动指定路径")
+            parsed = parse_desktop_storage(target_path)
+            bundle = ImportedAccountBundle(
+                external_uid=parsed["uid"] or None,
+                region="cn",
+                alias=str(params.get("alias") or "TRAE Desktop"),
+                kind="snapshot",
+                device_id=parsed["device_id"],
+                secrets={**parsed, "storage_path": str(target_path)},
+            )
+            return AuthFlowSession(
+                session_id=sid, plugin_id=self.manifest.id, flow_id=flow_id, region=region,
+                status="pending", message="正在导入桌面端凭证...", created_at=now, expires_at=now + 60,
+                metadata={"bundle": bundle.model_dump(mode="json")},
+            )
+
+        if flow_id == "manual":
+            tok = str(params.get("access_token") or "").strip()
+            did = str(params.get("device_id") or "").strip()
+            mid = str(params.get("machine_id") or "").strip()
+            if not tok or not re.fullmatch(r"\d{12,20}", did):
+                raise ValueError("需要有效的 JWT 与 12-20 位数字 device_id")
+            claims = jwt_claims(tok)
+            data = claims.get("data") if isinstance(claims.get("data"), dict) else {}
+            uid = str(claims.get("user_id") or claims.get("uid") or data.get("user_id") or data.get("id") or "")
+            bundle = ImportedAccountBundle(
+                external_uid=uid or None,
+                region="cn",
+                alias=str(params.get("alias") or uid[:8] or "TRAE Manual"),
+                kind="manual",
+                device_id=did,
+                secrets={
+                    "access_token": tok,
+                    "refresh_token": str(params.get("refresh_token") or ""),
+                    "device_id": did,
+                    "machine_id": mid or secrets.token_hex(32),
+                    "uid": uid,
+                    "expires_at": int(claims["exp"] * 1000) if isinstance(claims.get("exp"), (int, float)) else 0,
+                },
+            )
+            return AuthFlowSession(
+                session_id=sid, plugin_id=self.manifest.id, flow_id=flow_id, region=region,
+                status="pending", message="正在保存手动导入凭证...", created_at=now, expires_at=now + 60,
+                metadata={"bundle": bundle.model_dump(mode="json")},
+            )
+
+        verifier, challenge = pkce_pair()
+        priv_pem, pub_pem = generate_ec_keypair()
+        device_id = str(secrets.randbelow(9 * 10**14) + 10**14)
+        machine_id = secrets.token_hex(32)
+        cb_url = "http://127.0.0.1:18924/authorize"
+        auth_url = "https://www.trae.cn/authorization?" + urlencode(
+            {
+                "login_version": "1",
+                "auth_from": "trae",
+                "login_channel": "native_ide",
+                "plugin_version": "2.3.118016",
+                "auth_type": "local",
+                "client_id": cfg.client_id,
+                "redirect": "0",
+                "login_trace_id": sid,
+                "auth_callback_url": cb_url,
+                "machine_id": machine_id,
+                "device_id": device_id,
+                "x_machine_id": machine_id,
+                "x_device_id": device_id,
+                "x_app_version": cfg.ide_version,
+                "x_app_type": "stable",
+                "x_device_type": "windows",
+                "doubao_passport": "1",
+                "loginScope": "toc",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            }
+        )
+        self._oauth_sessions[sid] = {
+            "verifier": verifier, "priv_pem": priv_pem, "pub_pem": pub_pem,
+            "device_id": device_id, "machine_id": machine_id, "alias": str(params.get("alias") or ""),
+            "target_id": target_account.id if target_account else None,
+        }
+        return AuthFlowSession(
+            session_id=sid, plugin_id=self.manifest.id, flow_id=flow_id, region=region,
+            target_account_id=target_account.id if target_account else None,
+            status="pending", auth_url=auth_url, callback_url=cb_url,
+            message="在浏览器登录个人版 TRAE CN 后，将跳转的回调 URL 粘贴至此提交",
+            created_at=now, expires_at=now + 600,
+        )
+
+    async def poll_auth_flow(self, session: AuthFlowSession) -> AuthFlowPollResult:
+        if session.flow_id in ("snapshot", "manual"):
+            b = session.metadata.get("bundle")
+            if isinstance(b, dict):
+                return AuthFlowPollResult(status="completed", message="账号已添加", account_bundle=ImportedAccountBundle.model_validate(b))
+        return AuthFlowPollResult(status="pending", message="等待粘贴并提交回调 URL...")
+
+    async def submit_auth_callback(self, session: AuthFlowSession, callback_url: str) -> AuthFlowPollResult:
+        assert self.ctx is not None
+        st = self._oauth_sessions.get(session.session_id)
+        if not st:
+            return AuthFlowPollResult(status="expired", message="OAuth session expired")
+        cfg = self.ctx.get_config()
+        qs = parse_qs(urlsplit(callback_url.strip()).query)
+        code = (qs.get("AuthCode") or qs.get("authCode") or qs.get("auth_code") or [""])[0]
+        if not code:
+            raise ValueError("Missing AuthCode in callback URL")
+        device_info = {
+            "DeviceID": st["device_id"], "PlatformCode": "IDE_PC", "DeviceType": "PC",
+            "DeviceName": "Windows", "DeviceBrand": "Windows", "DeviceCPU": "x86_64",
+            "OSInfo": "Windows", "OSVersion": "10.0.26100", "ClientVersion": cfg.ide_version,
+            "MachineID": st["machine_id"], "DevicePublicKey": st["pub_pem"],
+        }
+        resp = await self.ctx.http_client.post(
+            f"{cfg.api_base.rstrip('/')}/trae/api/v3/oauth/ExchangeToken",
+            json={"ClientID": cfg.client_id, "AuthCode": code, "CodeVerifier": st["verifier"], "DeviceInfo": device_info, "IDEVersion": cfg.ide_version},
+        )
+        if resp.status_code != 200:
+            raise ValueError(f"ExchangeToken HTTP {resp.status_code}")
+        data = resp.json()
+        res = data.get("Result") or data.get("Data") or data
+        at = str(res.get("Token") or res.get("token") or res.get("access_token") or "")
+        rt = str(res.get("RefreshToken") or res.get("refresh_token") or "")
+        if not at:
+            raise ValueError("No access token in response")
+        # Enforce personal CN (toC) identity
+        info_r = await self.ctx.http_client.post(
+            f"{cfg.api_base.rstrip('/')}/cloudide/api/v3/trae/GetUserInfo",
+            headers={"x-cloudide-token": at},
+            json={},
+        )
+        info = info_r.json() if info_r.status_code == 200 else {}
+        if isinstance(info, dict) and not is_personal_cn_identity(info.get("Result") or info):
+            raise ValueError("Only personal TRAE CN (toC) accounts are supported")
+        claims = jwt_claims(at)
+        d = claims.get("data") if isinstance(claims.get("data"), dict) else {}
+        uid = str(claims.get("user_id") or claims.get("uid") or d.get("user_id") or d.get("id") or "")
+        self._oauth_sessions.pop(session.session_id, None)
+        return AuthFlowPollResult(
+            status="completed",
+            message="TRAE CN 授权成功",
+            reauth_account_id=st["target_id"],
+            account_bundle=ImportedAccountBundle(
+                external_uid=uid or None,
+                region="cn",
+                alias=st["alias"] or uid[:8] or "TRAE OAuth",
+                kind="oauth" if rt else "manual",
+                device_id=st["device_id"],
+                secrets={
+                    "access_token": at, "refresh_token": rt, "uid": uid,
+                    "device_id": st["device_id"], "machine_id": st["machine_id"],
+                    "private_key_pem": st["priv_pem"], "public_key_pem": st["pub_pem"],
+                    "device_info": device_info,
+                    "expires_at": int(claims["exp"] * 1000) if isinstance(claims.get("exp"), (int, float)) else 0,
+                },
+            ),
+        )
+
+    async def cancel_auth_flow(self, session: AuthFlowSession) -> None:
+        self._oauth_sessions.pop(session.session_id, None)
+
+    async def import_account(self, format_id: str, payload: dict[str, Any]) -> list[ImportedAccountBundle]:  # noqa: ARG002
+        doc = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        if doc.get("type") != "trae-auth":
+            raise ValueError("Expected portable trae-auth JSON")
+        acc = doc.get("account") or {}
+        sec = doc.get("secrets") or {}
+        mode = "manual" if acc.get("mode") == "snapshot" else str(acc.get("mode") or "manual")
+        return [
+            ImportedAccountBundle(
+                external_uid=str(acc.get("uid") or "") or None,
+                region="cn",
+                alias=str(acc.get("alias") or "TRAE"),
+                kind=mode,
+                device_id=str(acc.get("device_id") or "") or None,
+                checkin_enabled=False,
+                secrets={**sec, "device_id": str(acc.get("device_id") or ""), "machine_id": str(acc.get("machine_id") or "")},
+            )
+        ]
+
+    async def export_account(self, account: AccountContext) -> ExportedCredentialFile:
+        doc = {
+            "type": "trae-auth",
+            "version": 1,
+            "account": {
+                "id": account.id, "alias": account.alias, "uid": account.external_uid,
+                "mode": account.kind, "device_id": account.device_id,
+                "machine_id": account.secrets.get("machine_id", ""),
+            },
+            "secrets": {
+                k: v for k, v in account.secrets.items()
+                if k not in ("storage_path", "storage_fingerprint")
+            },
+        }
+        return ExportedCredentialFile(
+            filename=f"trae-auth-{account.id[:8]}.json",
+            content=json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+
+    async def execute_action(
+        self, action_id: str, account: AccountContext | None, params: dict[str, Any]  # noqa: ARG002
+    ) -> ActionResult:
+        if account is None or self.ctx is None:
+            return ActionResult(ok=False, message="Account required")
+        if action_id == "checkin_status":
+            cfg = self.ctx.get_config()
+            r = await self.ctx.http_client.post(
+                f"{cfg.api_base.rstrip('/')}/trae/api/v2/ug/checkin_credits/status",
+                json={"req_source": 1},
+                headers=_checkin_headers(cfg, account, str(account.secrets.get("access_token") or "")),
+            )
+            data = r.json() if r.text else {}
+            return ActionResult(ok=r.status_code == 200, message=f"checked_in={data.get('checked_in')}, credits={data.get('credits')}", data=data)
+        if action_id == "checkin_history":
+            # Fixed standalone bug: ALWAYS return normalized list under `days`
+            rows = await self.ctx.wal_journal.list_recent(account.id, limit=60)
+            return ActionResult(ok=True, message=f"共 {len(rows)} 条记录", data={"days": rows})
+        if action_id == "checkin":
+            return await self._wal_checkin(account)
+        if action_id == "refresh":
+            out = await self.refresh_account(account, force=True)
+            if out.updated and out.secrets:
+                await self.ctx.save_account_secrets(account.id, out.secrets, increment_generation=True)
+                return ActionResult(ok=True, message="刷新成功")
+            return ActionResult(ok=False, message=out.error or "刷新失败")
+        return ActionResult(ok=False, message=f"Unknown action: {action_id}")
+
+    async def _wal_checkin(self, account: AccountContext) -> ActionResult:
+        """At-most-once write-ahead journal state machine (fail-closed!)."""
+        assert self.ctx is not None
+        cfg = self.ctx.get_config()
+        biz_date = _beijing_today()
+        try:
+            existing = await self.ctx.wal_journal.get(account.id, biz_date)
+        except JournalCorruptError as exc:
+            return ActionResult(ok=False, status="corrupt", message=f"WAL 日志损坏，拒绝重复签到: {exc}")
+
+        if existing:
+            st = existing["state"]
+            if st in ("claim_attempting", "claim_sent"):
+                # Reconcile via status ONLY — NEVER resend claim!
+                return await self._reconcile_checkin(account, biz_date, existing)
+            if st in _TERMINAL_CHECKIN_STATES:
+                return ActionResult(ok=st in ("confirmed", "already_checked"), status=st, message=f"今日状态: {st}", data=existing)
+
+        token = str(account.secrets.get("access_token") or "")
+        hdrs = _checkin_headers(cfg, account, token)
+        base = cfg.api_base.rstrip("/")
+        # 1. Pre-check status
+        sr = await self.ctx.http_client.post(f"{base}/trae/api/v2/ug/checkin_credits/status", json={"req_source": 1}, headers=hdrs)
+        sdata = sr.json() if sr.status_code == 200 else {}
+        if sdata.get("enable") is False:
+            await self.ctx.wal_journal.put(account.id, biz_date, "disabled", sdata)
+            return ActionResult(ok=True, status="disabled", message="签到活动未启用", state_patch={"last_checkin": "disabled", "last_checkin_at": biz_date})
+        if sdata.get("checked_in") is True:
+            await self.ctx.wal_journal.put(account.id, biz_date, "already_checked", sdata)
+            return ActionResult(ok=True, status="already_checked", message="今日已签到", state_patch={"last_checkin": "already_checked", "last_checkin_at": biz_date})
+
+        # 2. WRITE-AHEAD flush BEFORE network claim!
+        attempt_id = uuid.uuid4().hex
+        await self.ctx.wal_journal.put(account.id, biz_date, "claim_attempting", {"started_at": time.time()}, attempt_id=attempt_id)
+
+        # 3. Single claim attempt (no retry!)
+        try:
+            cr = await self.ctx.http_client.post(f"{base}/trae/api/v2/ug/checkin_credits/claim", json={"req_source": 1}, headers=hdrs)
+        except Exception as exc:
+            await self.ctx.wal_journal.put(account.id, biz_date, "ambiguous", {"error": str(exc)}, attempt_id=attempt_id)
+            return ActionResult(ok=False, status="ambiguous", message=f"请求结果不确定（已锁定防重发）: {exc}", state_patch={"last_checkin": "ambiguous", "last_checkin_at": biz_date})
+
+        cdata = cr.json() if cr.text else {}
+        if cr.status_code != 200 or cdata.get("code") not in (None, 0, "0"):
+            await self.ctx.wal_journal.put(account.id, biz_date, "failed", {"http": cr.status_code, "data": cdata}, attempt_id=attempt_id)
+            return ActionResult(ok=False, status="failed", message=str(cdata.get("message") or f"HTTP {cr.status_code}"), state_patch={"last_checkin": "failed", "last_checkin_at": biz_date})
+
+        await self.ctx.wal_journal.put(account.id, biz_date, "claim_sent", cdata, attempt_id=attempt_id)
+        return await self._reconcile_checkin(account, biz_date, {"attempt_id": attempt_id})
+
+    async def _reconcile_checkin(self, account: AccountContext, biz_date: str, existing: dict[str, Any]) -> ActionResult:
+        assert self.ctx is not None
+        cfg = self.ctx.get_config()
+        sr = await self.ctx.http_client.post(
+            f"{cfg.api_base.rstrip('/')}/trae/api/v2/ug/checkin_credits/status",
+            json={"req_source": 1},
+            headers=_checkin_headers(cfg, account, str(account.secrets.get("access_token") or "")),
+        )
+        sdata = sr.json() if sr.status_code == 200 else {}
+        if sdata.get("checked_in") is True:
+            await self.ctx.wal_journal.put(account.id, biz_date, "confirmed", sdata, attempt_id=existing.get("attempt_id"))
+            return ActionResult(
+                ok=True, status="confirmed", message=f"签到已确认 (credits={sdata.get('credits')})",
+                state_patch={"last_checkin": "confirmed", "last_checkin_at": biz_date, "last_checkin_credits": sdata.get("credits")},
+            )
+        await self.ctx.wal_journal.put(account.id, biz_date, "ambiguous", sdata, attempt_id=existing.get("attempt_id"))
+        return ActionResult(
+            ok=False, status="ambiguous", message="签到待确认（已记录 WAL 防重复提交）",
+            state_patch={"last_checkin": "ambiguous", "last_checkin_at": biz_date},
+        )
+
+    async def get_account_detail_sections(self, account: AccountContext) -> list[DetailSection]:
+        return [
+            DetailSection(
+                id="meta",
+                title="TRAE CN 账号与风控信息",
+                kind="kv_grid",
+                data={
+                    "认证模式": account.kind,
+                    "Device ID": account.device_id or "-",
+                    "最近签到": account.state.get("last_checkin") or "未签到",
+                    "路由策略": "跨号故障转移" if self.allow_cross_account_failover() else "严格单账号亲和",
+                },
+            )
+        ]
+
+    def get_scheduled_jobs(self) -> list[ScheduledJobSpec]:
+        cfg = self.ctx.get_config() if self.ctx else TraeConfig()
+        ct = str(getattr(cfg, "checkin_time", "09:05"))
+        try:
+            hh, mm = [int(x) for x in ct.split(":", 1)]
+        except Exception:
+            hh, mm = 9, 5
+        return [
+            ScheduledJobSpec(
+                id="daily_checkin",
+                label="TRAE CN WAL 幂等每日签到",
+                trigger="cron",
+                cron=f"{mm} {hh} * * *",
+                timezone=str(getattr(cfg, "timezone", "Asia/Shanghai")),
+                enabled=bool(getattr(cfg, "checkin_enabled", True)),
+                handler_name="run_scheduled_job",
+            )
+        ]
+
+    async def run_scheduled_job(self, job_id: str) -> dict[str, Any]:
+        if job_id != "daily_checkin" or self.ctx is None:
+            return {"skipped": True}
+        accounts = await self.ctx.get_accounts(enabled_only=True)
+        done = 0
+        for acc in accounts:
+            if acc.reauth_required or not acc.checkin_enabled:
+                continue
+            res = await self._wal_checkin(acc)
+            if res.state_patch:
+                await self.ctx.update_account_state(acc.id, res.state_patch)
+            done += 1
+        return {"processed": done}
