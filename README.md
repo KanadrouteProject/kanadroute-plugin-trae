@@ -4,6 +4,8 @@ TRAE 中国个人版（toC）插件。支持桌面端 storage.json 密文解密�
 
 独立仓库：[KanadrouteProject/kanadroute-plugin-trae](https://github.com/KanadrouteProject/kanadroute-plugin-trae)
 
+本仓库同时作为 [Kanadroute 主仓库](https://github.com/KanadrouteProject/Kanadroute) 的 Git submodule，挂载路径为 `plugins/trae`。
+
 ## 能力概览
 
 - 区域：`cn`
@@ -23,7 +25,7 @@ uv run kanadroute plugin pack . -o dist/trae-1.0.0.zip
 
 以 `Root` 登录控制台 →「插件中心」→「上传插件包 (.zip)」。热加载成功后，左侧 **插件工作区** 会显示本插件菜单，并默认使用 `icon.png`。
 
-也可以把本仓库目录放到 Kanadroute 主仓库的 `plugins/trae` 下，作为内置插件加载。
+主仓库已通过 Git submodule 挂载本仓库到 `plugins/trae`。克隆主仓库后执行 `git submodule update --init --recursive`，即可作为内置插件加载。
 
 ## 使用说明
 
