@@ -1,4 +1,4 @@
-"""TRAE CN ProviderPlugin with v3_utils protocol, anti-WAF headers, and Fail-Closed WAL check-in."""
+"""TRAECN ProviderPlugin with v3_utils protocol, anti-WAF headers, and Fail-Closed WAL check-in."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from kanadroute_sdk import (
@@ -68,6 +68,43 @@ except Exception:
 
 _AUTH_CODES = {1001, 1002, 4014, 20324, 20101, 20315, 20125, 20126, 20401, 20403, 20405, 10101}
 _TERMINAL_CHECKIN_STATES = {"disabled", "already_checked", "confirmed", "failed", "ambiguous"}
+
+
+def _extract_trae_auth_code(callback_url: str) -> str:
+    raw = callback_url.strip()
+    if raw.startswith(("http://", "https://")):
+        parsed = urlsplit(raw)
+        query = parsed.query or parsed.fragment
+    elif "?" in raw:
+        query = raw.split("?", 1)[1]
+    else:
+        query = raw.lstrip("?")
+    qs = parse_qs(query)
+    for key in ("AuthCode", "authCode", "auth_code", "code"):
+        vals = qs.get(key) or []
+        if vals and vals[0]:
+            return unquote(vals[0])
+    info = (qs.get("authCodeInfo") or qs.get("AuthCodeInfo") or [""])[0]
+    if info:
+        try:
+            parsed_info = json.loads(unquote(info))
+        except Exception:
+            parsed_info = None
+        if isinstance(parsed_info, dict):
+            code = parsed_info.get("AuthCode") or parsed_info.get("authCode") or parsed_info.get("auth_code")
+            if code:
+                return str(code)
+    return ""
+
+
+def _extra_config_of(item: dict[str, Any]) -> dict[str, Any]:
+    extra = item.get("extra_config") or {}
+    if isinstance(extra, str):
+        try:
+            extra = json.loads(extra)
+        except Exception:
+            extra = {}
+    return extra if isinstance(extra, dict) else {}
 
 
 def _beijing_today() -> str:
@@ -200,7 +237,7 @@ class TraePlugin(ProviderPlugin):
                 AuthFlowSpec(
                     id="oauth",
                     label="个人版 CN OAuth (ECDSA 设备证明)",
-                    description="生成 TRAE CN 授权链接，完成后粘贴回调 URL 完成绑定",
+                    description="生成 TRAECN 授权链接，完成后粘贴回调 URL 完成绑定",
                     kind="loopback_callback",
                     supports_manual_callback=True,
                     supports_reauth=True,
@@ -264,8 +301,8 @@ class TraePlugin(ProviderPlugin):
             builtin_pages=[
                 BuiltinPageSpec(
                     id="accounts",
-                    label="TRAE 账号",
-                    title="TRAE CN 账号与风控工作台",
+                    label="TRAECN 账号",
+                    title="TRAECN 账号与风控工作台",
                     description="管理唯一 Device ID 绑定、单号亲和防风控策略与 WAL Fail-Closed 幂等每日签到",
                     icon="shield",
                     kind="accounts",
@@ -318,7 +355,10 @@ class TraePlugin(ProviderPlugin):
         )
 
     def resolve_model_alias(self, requested_id: str) -> tuple[str, str | None] | None:
-        if requested_id.lower().startswith("trae/"):
+        low = requested_id.lower()
+        if low.startswith("traecn/"):
+            return requested_id[7:], "cn"
+        if low.startswith("trae/"):
             return requested_id[5:], "cn"
         return None
 
@@ -361,39 +401,80 @@ class TraePlugin(ProviderPlugin):
             cname = str(item.get("config_name") or "")
             if not cname:
                 continue
+            if not hasattr(self, "_catalog_by_name"):
+                self._catalog_by_name = {}
+            self._catalog_by_name[cname] = item
             dcfg = item.get("display_config") or {}
             rcfg = item.get("reasoning_effort_config") or {}
             ctx_map = item.get("context_window_tokens") or {}
             details = item.get("model_detail_list") or []
             max_out = int(details[0].get("max_tokens") or 0) if details and isinstance(details[0], dict) else None
+            max_ctx = int(ctx_map.get("max") or ctx_map.get("dev") or ctx_map.get("default") or 0) or None
+            efforts = [str(x) for x in (rcfg.get("options") or [])]
+            billing = dcfg.get("billing") or dcfg.get("credit") or item.get("billing") or item.get("credit_cost") or item.get("price_factor")
+            desc = str(dcfg.get("description") or dcfg.get("desc") or dcfg.get("intro") or item.get("description") or "")
+            if not desc:
+                bits = [str(dcfg.get("display_name") or cname)]
+                if billing is not None:
+                    bits.append(f"计费 {billing}")
+                if max_ctx:
+                    bits.append(f"最大上下文 {max_ctx}")
+                if efforts:
+                    bits.append("思考强度 " + "/".join(efforts))
+                desc = "，".join(bits)
+            try:
+                credit_mul = float(billing) if isinstance(billing, (int, float)) else None
+            except (TypeError, ValueError):
+                credit_mul = None
             out.append(
                 ModelDescriptor(
                     id=cname,
                     display_name=str(dcfg.get("display_name") or cname),
                     region=region,
-                    context_window=int(ctx_map.get("max") or ctx_map.get("default") or 0) or None,
+                    context_window=max_ctx,
                     max_output_tokens=max_out or None,
-                    supports_tools=bool((item.get("extra_config") or {}).get("native_function_call", True)),
+                    supports_tools=bool(_extra_config_of(item).get("native_function_call", True)),
                     supports_reasoning=bool(rcfg.get("support_thinking")),
-                    reasoning_efforts=list(rcfg.get("options") or []),
+                    reasoning_efforts=efforts,
                     default_reasoning_effort=rcfg.get("default_level"),
                     supports_vision=bool(dcfg.get("multimodal")),
                     is_default=bool(item.get("is_default")),
+                    credit_multiplier=credit_mul,
+                    description=desc,
                     aliases=[f"{cname}__dev"],
+                    raw=item,
                 )
             )
         return out
 
     async def prepare_request(self, account: AccountContext, req: CanonicalChatRequest) -> PreparedRequest:
         cfg = self.ctx.get_config() if self.ctx else TraeConfig()
-        bare = req.model[5:] if req.model.lower().startswith("trae/") else req.model
+        low = req.model.lower()
+        bare = req.model[7:] if low.startswith("traecn/") else (req.model[5:] if low.startswith("trae/") else req.model)
+        if bare.endswith("__dev"):
+            config_name = bare[: -len("__dev")]
+            model_name = bare
+        else:
+            config_name = bare
+            model_name = f"{bare}__dev"
         messages = _convert_messages(req.messages)
         body: dict[str, Any] = {
-            "model_name": bare,
-            "config_name": bare,
+            "function": "chat_v3",
+            "model": model_name,
+            "model_name": model_name,
+            "config_name": config_name,
+            "config_source": 1,
+            "is_custom_model": False,
+            "provider": "",
             "messages": messages,
             "stream": True,
         }
+        rec = getattr(self, "_catalog_by_name", {}).get(config_name) or {}
+        ctx_map = rec.get("context_window_tokens") if isinstance(rec, dict) else {}
+        max_ctx = int((ctx_map or {}).get("max") or (ctx_map or {}).get("dev") or 0)
+        if max_ctx:
+            body["context_window"] = max_ctx
+            body["max_mode"] = True
         if req.tools:
             converted_tools = []
             for t in req.tools:
@@ -415,7 +496,12 @@ class TraePlugin(ProviderPlugin):
         if req.max_tokens or req.max_completion_tokens:
             body["max_tokens"] = int(req.max_tokens or req.max_completion_tokens)
         if req.reasoning_effort:
-            body["reasoning_effort"] = req.reasoning_effort
+            effort = str(req.reasoning_effort).lower()
+            rec = getattr(self, "_catalog_by_name", {}).get(config_name) or {}
+            options = [str(x) for x in ((rec.get("reasoning_effort_config") or {}).get("options") or [])]
+            if options and effort not in options:
+                effort = options[-1]
+            body["reasoning_effort"] = effort
 
         token = str(account.secrets.get("access_token") or "")
         url = f"{cfg.agent_base.rstrip('/')}/api/agent/v3/llm_utils_chat"
@@ -670,7 +756,9 @@ class TraePlugin(ProviderPlugin):
                 "x_device_id": device_id,
                 "x_app_version": cfg.ide_version,
                 "x_app_type": "stable",
+                "x_device_brand": "PC",
                 "x_device_type": "windows",
+                "x_os_version": "Windows 10",
                 "doubao_passport": "1",
                 "loginScope": "toc",
                 "code_challenge": challenge,
@@ -686,7 +774,7 @@ class TraePlugin(ProviderPlugin):
             session_id=sid, plugin_id=self.manifest.id, flow_id=flow_id, region=region,
             target_account_id=target_account.id if target_account else None,
             status="pending", auth_url=auth_url, callback_url=cb_url,
-            message="在浏览器登录个人版 TRAE CN 后，将跳转的回调 URL 粘贴至此提交",
+            message="在浏览器登录个人版 TRAECN 后，将跳转的回调 URL 粘贴至此提交",
             created_at=now, expires_at=now + 600,
         )
 
@@ -703,33 +791,64 @@ class TraePlugin(ProviderPlugin):
         if not st:
             return AuthFlowPollResult(status="expired", message="OAuth session expired")
         cfg = self.ctx.get_config()
-        qs = parse_qs(urlsplit(callback_url.strip()).query)
+        parsed = urlsplit(callback_url.strip())
+        qs = parse_qs(parsed.query)
+        if parsed.fragment:
+            frag = parse_qs(parsed.fragment)
+            for k, v in frag.items():
+                qs.setdefault(k, v)
         code = (qs.get("AuthCode") or qs.get("authCode") or qs.get("auth_code") or [""])[0]
         if not code:
-            raise ValueError("Missing AuthCode in callback URL")
+            code = _extract_trae_auth_code(callback_url)
+        if not code:
+            raw_info = (qs.get("authCodeInfo") or qs.get("auth_code_info") or [""])[0]
+            if raw_info:
+                try:
+                    info_obj = json.loads(raw_info)
+                    if isinstance(info_obj, dict):
+                        code = str(info_obj.get("AuthCode") or info_obj.get("authCode") or info_obj.get("auth_code") or "")
+                except Exception:
+                    code = ""
+        user_jwt_raw = (qs.get("userJwt") or qs.get("user_jwt") or [""])[0]
+        direct_token = ""
+        direct_refresh = ""
+        if not code and user_jwt_raw:
+            try:
+                jwt_obj = json.loads(user_jwt_raw)
+            except Exception:
+                jwt_obj = {"Token": user_jwt_raw} if user_jwt_raw.count(".") == 2 else {}
+            if isinstance(jwt_obj, dict):
+                direct_token = str(jwt_obj.get("Token") or jwt_obj.get("token") or jwt_obj.get("access_token") or jwt_obj.get("userJwt") or "")
+                direct_refresh = str(jwt_obj.get("RefreshToken") or jwt_obj.get("refresh_token") or jwt_obj.get("refreshToken") or "")
+        if not code and not direct_token:
+            raise ValueError("回调 URL 中未找到 AuthCode / authCodeInfo / userJwt")
         device_info = {
             "DeviceID": st["device_id"], "PlatformCode": "IDE_PC", "DeviceType": "PC",
             "DeviceName": "Windows", "DeviceBrand": "Windows", "DeviceCPU": "x86_64",
             "OSInfo": "Windows", "OSVersion": "10.0.26100", "ClientVersion": cfg.ide_version,
             "MachineID": st["machine_id"], "DevicePublicKey": st["pub_pem"],
         }
-        resp = await self.ctx.http_client.post(
-            f"{cfg.api_base.rstrip('/')}/trae/api/v3/oauth/ExchangeToken",
-            json={"ClientID": cfg.client_id, "AuthCode": code, "CodeVerifier": st["verifier"], "DeviceInfo": device_info, "IDEVersion": cfg.ide_version},
-        )
-        if resp.status_code != 200:
-            raise ValueError(f"ExchangeToken HTTP {resp.status_code}")
-        data = resp.json()
-        res = data.get("Result") or data.get("Data") or data
-        at = str(res.get("Token") or res.get("token") or res.get("access_token") or "")
-        rt = str(res.get("RefreshToken") or res.get("refresh_token") or "")
-        if not at:
-            raise ValueError("No access token in response")
+        if direct_token:
+            at = direct_token
+            rt = direct_refresh
+        else:
+            resp = await self.ctx.http_client.post(
+                f"{cfg.api_base.rstrip('/')}/trae/api/v3/oauth/ExchangeToken",
+                json={"ClientID": cfg.client_id, "AuthCode": code, "CodeVerifier": st["verifier"], "DeviceInfo": device_info, "IDEVersion": cfg.ide_version},
+            )
+            if resp.status_code != 200:
+                raise ValueError(f"ExchangeToken HTTP {resp.status_code}")
+            data = resp.json()
+            res = data.get("Result") or data.get("Data") or data
+            at = str(res.get("Token") or res.get("token") or res.get("access_token") or "")
+            rt = str(res.get("RefreshToken") or res.get("refresh_token") or "")
+            if not at:
+                raise ValueError("No access token in response")
         # Enforce personal CN (toC) identity
         info_r = await self.ctx.http_client.post(
             f"{cfg.api_base.rstrip('/')}/cloudide/api/v3/trae/GetUserInfo",
             headers={"x-cloudide-token": at},
-            json={},
+            json={"ReqSource": "IDE"},
         )
         info = info_r.json() if info_r.status_code == 200 else {}
         if isinstance(info, dict) and not is_personal_cn_identity(info.get("Result") or info):
