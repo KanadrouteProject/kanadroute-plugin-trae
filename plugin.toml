@@ -14,4 +14,6 @@ regions = ["cn"]
 failover_default = false
 single_account_affinity_default = true
 pool_strategy_default = "single_affinity"
+min_kernel_version = "1.1.0"
+replaces_ids = ["trae"]
 icon = "icon.png"
