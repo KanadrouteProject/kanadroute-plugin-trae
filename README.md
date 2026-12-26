@@ -36,3 +36,7 @@ uv run kanadroute plugin pack . -o dist/traecn-1.0.0.zip
 4. 签到使用 Fail-Closed WAL，避免重复提交产生副作用。签到产品逻辑保持原样，不改为终身一次。
 
 主项目与开发文档见 [KanadrouteProject/Kanadroute](https://github.com/KanadrouteProject/Kanadroute)。
+
+## 开源协议
+
+本插件采用 **MIT License** 开源，详见 [LICENSE](LICENSE)。
