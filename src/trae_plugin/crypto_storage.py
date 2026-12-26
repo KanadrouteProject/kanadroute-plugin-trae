@@ -124,8 +124,7 @@ def default_storage_paths() -> list[Path]:
     ]
 
 
-def parse_desktop_storage(path: Path) -> dict[str, Any]:
-    doc = json.loads(path.read_text(encoding="utf-8"))
+def parse_desktop_storage_doc(doc: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise ValueError("storage.json must be a JSON object")
     raw_blob = doc.get(_AUTH_KEY)
@@ -161,3 +160,8 @@ def parse_desktop_storage(path: Path) -> dict[str, Any]:
         "uid": uid,
         "expires_at": int(exp * 1000) if isinstance(exp, (int, float)) else 0,
     }
+
+
+def parse_desktop_storage(path: Path) -> dict[str, Any]:
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    return parse_desktop_storage_doc(doc)

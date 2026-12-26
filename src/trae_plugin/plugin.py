@@ -28,6 +28,7 @@ from kanadroute_sdk import (
     BuiltinPageSpec,
     BuiltinStatSpec,
     CanonicalChatRequest,
+    CredentialImportFormat,
     DetailSection,
     ExportedCredentialFile,
     FieldHint,
@@ -48,6 +49,7 @@ from kanadroute_sdk import (
     UpstreamError,
     UpstreamErrorKind,
     UsageData,
+    extract_import_json_documents,
 )
 from pydantic import BaseModel
 
@@ -59,6 +61,7 @@ from .crypto_storage import (
     jwt_claims,
     make_device_proof,
     parse_desktop_storage,
+    parse_desktop_storage_doc,
     pkce_pair,
 )
 
@@ -302,7 +305,34 @@ class TraePlugin(ProviderPlugin):
                 ),
             ],
             import_formats=[
-                AuthFlowSpec(id="trae_credential", label="导入 trae-auth v1 JSON", kind="file_upload", accept=".json")
+                CredentialImportFormat(
+                    id="trae_credential",
+                    label="导入 trae-auth v1 JSON",
+                    description="支持上传单个或多个导出的 trae-auth v1 凭据 JSON，或直接粘贴 JSON 内容，支持单账号凭据替换重登。",
+                    input_mode="file_or_paste",
+                    content_format="json",
+                    accept=".json",
+                    multiple=True,
+                    supports_reauth=True,
+                    regions=["cn"],
+                    placeholder='{"type": "trae-auth", "version": 1, "account": {...}, "secrets": {...}}',
+                    example='{\n  "type": "trae-auth",\n  "version": 1,\n  "account": {\n    "alias": "我的 TRAECN",\n    "uid": "uid-example",\n    "mode": "oauth",\n    "device_id": "123456789012345",\n    "machine_id": "machine-id"\n  },\n  "secrets": {\n    "access_token": "your-jwt-token",\n    "refresh_token": "your-refresh-token"\n  }\n}',
+                ),
+                CredentialImportFormat(
+                    id="trae_storage",
+                    label="导入桌面端 storage.json",
+                    description="直接上传或粘贴本机 TRAE CN 桌面端 globalStorage/storage.json，自动解密 tc 密文（适用于 Docker 或远程部署）。",
+                    input_mode="file_or_paste",
+                    content_format="json",
+                    accept=".json",
+                    multiple=True,
+                    supports_reauth=True,
+                    regions=["cn"],
+                    fields=[
+                        FieldHint(name="alias", label="备注名称（可选）", placeholder="本机 TRAECN"),
+                    ],
+                    placeholder='{"iCubeAuthInfo://icube.cloudide": "tc...", "telemetry.machineId": "..."}',
+                ),
             ],
             supports_export=True,
             account_actions=[
@@ -917,24 +947,79 @@ class TraePlugin(ProviderPlugin):
     async def cancel_auth_flow(self, session: AuthFlowSession) -> None:
         self._oauth_sessions.pop(session.session_id, None)
 
-    async def import_account(self, format_id: str, payload: dict[str, Any]) -> list[ImportedAccountBundle]:  # noqa: ARG002
-        doc = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-        if doc.get("type") != "trae-auth":
-            raise ValueError("Expected portable trae-auth JSON")
-        acc = doc.get("account") or {}
-        sec = doc.get("secrets") or {}
-        mode = "manual" if acc.get("mode") == "snapshot" else str(acc.get("mode") or "manual")
-        return [
-            ImportedAccountBundle(
-                external_uid=str(acc.get("uid") or "") or None,
-                region="cn",
-                alias=str(acc.get("alias") or "TRAECN"),
-                kind=mode,
-                device_id=str(acc.get("device_id") or "") or None,
-                checkin_enabled=False,
-                secrets={**sec, "device_id": str(acc.get("device_id") or ""), "machine_id": str(acc.get("machine_id") or "")},
+    async def import_account(self, format_id: str, payload: dict[str, Any]) -> list[ImportedAccountBundle]:
+        if format_id not in ("trae_credential", "trae_storage"):
+            raise NotImplementedError(f"不支持的 TRAECN 导入格式：{format_id}")
+
+        raw_docs = extract_import_json_documents(payload)
+        params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+
+        if format_id == "trae_storage":
+            alias_override = str(params.get("alias") or payload.get("alias") or "").strip()
+            bundles: list[ImportedAccountBundle] = []
+            for doc in raw_docs:
+                if not isinstance(doc, dict):
+                    raise ValueError("storage.json 内容必须是 JSON 对象")
+                try:
+                    parsed = parse_desktop_storage_doc(doc)
+                except ValueError as exc:
+                    raise ValueError(f"解析桌面端 storage.json 失败：{exc}") from None
+                uid = str(parsed.get("uid") or "").strip()
+                bundles.append(
+                    ImportedAccountBundle(
+                        external_uid=uid or None,
+                        region="cn",
+                        alias=alias_override or uid or "TRAECN",
+                        kind="manual",
+                        device_id=str(parsed.get("device_id") or "") or None,
+                        checkin_enabled=False,
+                        secrets={
+                            "access_token": parsed["access_token"],
+                            "refresh_token": parsed.get("refresh_token", ""),
+                            "device_id": parsed["device_id"],
+                            "machine_id": parsed["machine_id"],
+                            "expires_at": int(parsed.get("expires_at") or 0),
+                        },
+                    )
+                )
+            return bundles
+
+        items: list[dict[str, Any]] = []
+        for doc in raw_docs:
+            if isinstance(doc, list):
+                items.extend(x for x in doc if isinstance(x, dict))
+            elif isinstance(doc, dict) and isinstance(doc.get("accounts"), list):
+                items.extend(x for x in doc["accounts"] if isinstance(x, dict))
+            elif isinstance(doc, dict):
+                items.append(doc)
+        if not items:
+            raise ValueError("未在导入内容中找到有效的 TRAECN 凭据对象")
+
+        bundles = []
+        for doc in items:
+            if doc.get("type") != "trae-auth":
+                raise ValueError("TRAECN 凭据 JSON 的 type 字段必须为 'trae-auth'")
+            acc = doc.get("account") if isinstance(doc.get("account"), dict) else {}
+            sec = doc.get("secrets") if isinstance(doc.get("secrets"), dict) else {}
+            at = str(sec.get("access_token") or "").strip()
+            rt = str(sec.get("refresh_token") or "").strip()
+            if not (at or rt):
+                raise ValueError("TRAECN 凭据 secrets 中缺少 access_token 或 refresh_token")
+            mode = "manual" if acc.get("mode") == "snapshot" else str(acc.get("mode") or "manual")
+            dev_id = str(acc.get("device_id") or sec.get("device_id") or "").strip()
+            machine_id = str(acc.get("machine_id") or sec.get("machine_id") or "").strip()
+            bundles.append(
+                ImportedAccountBundle(
+                    external_uid=str(acc.get("uid") or "").strip() or None,
+                    region="cn",
+                    alias=str(acc.get("alias") or "TRAECN"),
+                    kind=mode,
+                    device_id=dev_id or None,
+                    checkin_enabled=False,
+                    secrets={**sec, "access_token": at, "refresh_token": rt, "device_id": dev_id, "machine_id": machine_id},
+                )
             )
-        ]
+        return bundles
 
     async def export_account(self, account: AccountContext) -> ExportedCredentialFile:
         doc = {
